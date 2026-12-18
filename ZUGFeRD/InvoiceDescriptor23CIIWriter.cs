@@ -59,6 +59,7 @@ namespace s2industries.ZUGFeRD
         /// <param name="stream">The target stream for saving the invoice</param>
         /// <param name="format">Format of the target file</param>
         /// <param name="options">Optional `InvoiceFormatOptions` for custom formatting of invoice file</param>
+        /// <remarks>BR-53: BT-6 und BT-111 verwenden dieselbe Ausgabebedingung.</remarks>
         public override void Save(InvoiceDescriptor descriptor, Stream stream, ZUGFeRDFormats format = ZUGFeRDFormats.CII, InvoiceFormatOptions options = null)
         {
             if (!stream.CanWrite || !stream.CanSeek)
@@ -69,6 +70,7 @@ namespace s2industries.ZUGFeRD
             long streamPosition = stream.Position;
 
             this._Descriptor = descriptor;
+            _validateAdvancePayments();
             this._Writer = new ProfileAwareXmlTextWriter(stream, descriptor.Profile, options?.AutomaticallyCleanInvalidCharacters ?? false);
             this._Writer.SetNamespaces(_Namespaces);
 
@@ -290,11 +292,11 @@ namespace s2industries.ZUGFeRD
                 {
                     _Writer.WriteStartElement("ram", "SpecifiedLineTradeAgreement", Profile.Basic | Profile.Comfort | Profile.Extended | Profile.XRechnung1 | Profile.XRechnung);
 
-                    #region SellerOrderReferencedDocument (Comfort, Extended, XRechnung)
+                    #region SellerOrderReferencedDocument (Extended)
                     if (tradeLineItem.SellerOrderReferencedDocument != null &&
                         !string.IsNullOrWhiteSpace(tradeLineItem.SellerOrderReferencedDocument.ID))
                     {
-                        _Writer.WriteStartElement("ram", "SellerOrderReferencedDocument", PROFILE_COMFORT_EXTENDED_XRECHNUNG);
+                        _Writer.WriteStartElement("ram", "SellerOrderReferencedDocument", Profile.Extended);
                         _Writer.WriteOptionalElementString("ram", "IssuerAssignedID", tradeLineItem.SellerOrderReferencedDocument.ID);
 
                         if (tradeLineItem.SellerOrderReferencedDocument.IssueDateTime.HasValue)
@@ -370,7 +372,7 @@ namespace s2industries.ZUGFeRD
                     #region AdditionalReferencedDocument (Extended)
 
                     //Detailangaben zu einer zusätzlichen Dokumentenreferenz
-                    foreach (AdditionalReferencedDocument document in tradeLineItem.AdditionalReferencedDocuments)
+                    foreach (AdditionalReferencedDocument document in tradeLineItem.AdditionalReferencedDocuments.Where(x => x.TypeCode != AdditionalReferencedDocumentTypeCode.InvoiceDataSheet))
                     {
                         _writeAdditionalReferencedDocument(document, Profile.Extended, "BG-X-3");
                     } // !foreach(document)
@@ -559,26 +561,26 @@ namespace s2industries.ZUGFeRD
                 //Detailinformationen zu Positionssummen
                 _WriteComment(_Writer, options, InvoiceCommentConstants.SpecifiedTradeSettlementLineMonetarySummationComment);
                 _Writer.WriteStartElement("ram", "SpecifiedTradeSettlementLineMonetarySummation");
-                decimal total = 0m;
+                decimal lineTotalAmount = 0m;
                 if (tradeLineItem.LineTotalAmount.HasValue)
                 {
-                    total = tradeLineItem.LineTotalAmount.Value;
+                    lineTotalAmount = tradeLineItem.LineTotalAmount.Value;
                 }
                 else
                 {
-                    total = tradeLineItem.NetUnitPrice * tradeLineItem.BilledQuantity;
+                    lineTotalAmount = tradeLineItem.NetUnitPrice * tradeLineItem.BilledQuantity;
                     if (tradeLineItem.NetQuantity.HasValue && (tradeLineItem.NetQuantity.Value != 0))
                     {
-                        total /= tradeLineItem.NetQuantity.Value;
+                        lineTotalAmount /= tradeLineItem.NetQuantity.Value;
                     }
                 }
 
                 _Writer.WriteStartElement("ram", "LineTotalAmount", Profile.Basic | Profile.Comfort | Profile.Extended | Profile.XRechnung1 | Profile.XRechnung);
-                _Writer.WriteValue(_formatDecimal(total));
+                _Writer.WriteValue(_formatDecimal(lineTotalAmount));
                 _Writer.WriteEndElement(); // !ram:LineTotalAmount
 
-                // TODO: TotalAllowanceChargeAmount
-                //Gesamtbetrag der Positionszu- und Abschläge
+                // Gesamtbetrag der Positionszu- und Abschläge; nur Extended, in EN 16931 nicht verwendet.
+                _writeOptionalAmount(_Writer, "ram", "TotalAllowanceChargeAmount", tradeLineItem.TotalAllowanceChargeAmount, 2, false, Profile.Extended);
                 _Writer.WriteEndElement(); // ram:SpecifiedTradeSettlementMonetarySummation
                 #endregion                
 
@@ -820,6 +822,26 @@ namespace s2industries.ZUGFeRD
             }
             #endregion
 
+            #region ReceivingAdviceReferencedDocument
+            if (this._Descriptor.ReceivingAdviceReferencedDocument != null)
+            {
+                _Writer.WriteStartElement("ram", "ReceivingAdviceReferencedDocument", PROFILE_COMFORT_EXTENDED_XRECHNUNG); // CII-SR-174 is a warning only
+                _Writer.WriteElementString("ram", "IssuerAssignedID", this._Descriptor.ReceivingAdviceReferencedDocument.ID);
+
+                if (this._Descriptor.ReceivingAdviceReferencedDocument.IssueDateTime.HasValue)
+                {
+                    _Writer.WriteStartElement("ram", "FormattedIssueDateTime", Profile.Extended);
+                    _Writer.WriteStartElement("qdt", "DateTimeString");
+                    _Writer.WriteAttributeString("format", "102");
+                    _Writer.WriteValue(_formatDate(this._Descriptor.ReceivingAdviceReferencedDocument.IssueDateTime.Value));
+                    _Writer.WriteEndElement(); // !qdt:DateTimeString
+                    _Writer.WriteEndElement(); // !ram:FormattedIssueDateTime
+                }
+
+                _Writer.WriteEndElement(); // !ReceivingAdviceReferencedDocument
+            }
+            #endregion
+
             #region DeliveryNoteReferencedDocument
             if (this._Descriptor.DeliveryNoteReferencedDocument != null)
             {
@@ -880,7 +902,12 @@ namespace s2industries.ZUGFeRD
 
             //   3. TaxCurrencyCode (optional)
             //   BT-6
-            if (this._Descriptor.TaxCurrency.HasValue)
+            // BR-53 verlangt BT-111 zu BT-6; R005 verlangt eine von BT-5 abweichende Währung.
+            // Die gemeinsame Bedingung verhindert BT-6 ohne tatsächlich ausgegebenen Betrag.
+            bool writeAccountingCurrency = this._Descriptor.TaxCurrency.HasValue &&
+                this._Descriptor.TaxCurrency.Value != this._Descriptor.Currency &&
+                this._Descriptor.TaxTotalAmountInAccountingCurrency.HasValue;
+            if (writeAccountingCurrency)
             {
                 _Writer.WriteElementString("ram", "TaxCurrencyCode", this._Descriptor.TaxCurrency.Value.EnumToString(), profile: Profile.Comfort | Profile.Extended | Profile.XRechnung1 | Profile.XRechnung);
             }
@@ -1216,10 +1243,8 @@ namespace s2industries.ZUGFeRD
 
             _writeOptionalAmount(_Writer, "ram", "TaxTotalAmount", this._Descriptor.TaxTotalAmount, forceCurrency: true);               // BT-110: Gesamtbetrag der Rechnungsumsatzsteuer in Rechnungswährung
 
-            // BT-111: TaxTotalAmount in accounting currency — only when BT-6 (TaxCurrency) differs from BT-5 (Currency)
-            if (this._Descriptor.TaxCurrency.HasValue &&
-                this._Descriptor.TaxCurrency.Value != this._Descriptor.Currency &&
-                this._Descriptor.TaxTotalAmountInAccountingCurrency.HasValue)
+            // BT-111: Steuerbetrag in der von BT-5 abweichenden Buchungswährung BT-6.
+            if (writeAccountingCurrency)
             {
                 _Writer.WriteStartElement("ram", "TaxTotalAmount");
                 _Writer.WriteAttributeString("currencyID", this._Descriptor.TaxCurrency.Value.EnumToString());
@@ -1283,7 +1308,50 @@ namespace s2industries.ZUGFeRD
                 }
             }
 
-            // TODO: SpecifiedAdvancePayment (0..unbounded), BG-X-45
+            #region SpecifiedAdvancePayment
+            if (this._Descriptor.Profile == Profile.Extended)
+            {
+                foreach (AdvancePayment advancePayment in this._Descriptor.GetAdvancePayments())
+                {
+                    _Writer.WriteStartElement("ram", "SpecifiedAdvancePayment");
+                    _writeOptionalAmount(_Writer, "ram", "PaidAmount", advancePayment.PaidAmount);
+
+                    if (advancePayment.FormattedReceivedDateTime.HasValue)
+                    {
+                        _Writer.WriteStartElement("ram", "FormattedReceivedDateTime");
+                        _writeElementWithAttributeWithPrefix(_Writer, "qdt", "DateTimeString", "format", "102", _formatDate(advancePayment.FormattedReceivedDateTime.Value));
+                        _Writer.WriteEndElement(); // !ram:FormattedReceivedDateTime
+                    }
+
+                    foreach (Tax includedTradeTax in advancePayment.IncludedTradeTaxes)
+                    {
+                        _Writer.WriteStartElement("ram", "IncludedTradeTax");
+                        _Writer.WriteElementString("ram", "CalculatedAmount", _formatDecimal(includedTradeTax.TaxAmount));
+                        _Writer.WriteElementString("ram", "TypeCode", includedTradeTax.TypeCode.EnumToString());
+                        _Writer.WriteElementString("ram", "CategoryCode", includedTradeTax.CategoryCode.EnumToString());
+                        _Writer.WriteElementString("ram", "RateApplicablePercent", _formatDecimal(includedTradeTax.Percent));
+                        _Writer.WriteEndElement(); // !ram:IncludedTradeTax
+                    }
+
+                    InvoiceReferencedDocument referencedDocument = advancePayment.InvoiceSpecifiedReferencedDocument;
+                    if (referencedDocument != null)
+                    {
+                        _Writer.WriteStartElement("ram", "InvoiceSpecifiedReferencedDocument");
+                        _Writer.WriteElementString("ram", "IssuerAssignedID", referencedDocument.ID);
+                        _Writer.WriteOptionalElementString("ram", "TypeCode", referencedDocument.TypeCode.EnumToString());
+                        if (referencedDocument.IssueDateTime.HasValue)
+                        {
+                            _Writer.WriteStartElement("ram", "FormattedIssueDateTime");
+                            _writeElementWithAttributeWithPrefix(_Writer, "qdt", "DateTimeString", "format", "102", _formatDate(referencedDocument.IssueDateTime.Value));
+                            _Writer.WriteEndElement(); // !ram:FormattedIssueDateTime
+                        }
+                        _Writer.WriteEndElement(); // !ram:InvoiceSpecifiedReferencedDocument
+                    }
+
+                    _Writer.WriteEndElement(); // !ram:SpecifiedAdvancePayment
+                }
+            }
+            #endregion
 
             #endregion
             _Writer.WriteEndElement(); // !ram:ApplicableHeaderTradeSettlement
@@ -1299,6 +1367,39 @@ namespace s2industries.ZUGFeRD
 
             stream.Seek(streamPosition, SeekOrigin.Begin);
         } // !Save()
+
+
+        /// <summary>
+        /// Prüft die für BG-X-45 vorgeschriebenen Daten vor der Serialisierung.
+        /// </summary>
+        private void _validateAdvancePayments()
+        {
+            if (this._Descriptor.Profile != Profile.Extended || this._Descriptor.AdvancePayments == null)
+            {
+                return;
+            }
+
+            foreach (AdvancePayment advancePayment in this._Descriptor.AdvancePayments)
+            {
+                if (advancePayment == null || !advancePayment.PaidAmount.HasValue)
+                {
+                    throw new MissingDataException("Advance payment paid amount is required (BG-X-45).");
+                }
+                if (advancePayment.IncludedTradeTaxes == null || advancePayment.IncludedTradeTaxes.Count == 0)
+                {
+                    throw new MissingDataException("At least one included trade tax is required for an advance payment (BG-X-45).");
+                }
+                if (advancePayment.IncludedTradeTaxes.Any(tax => tax == null || !tax.TypeCode.HasValue || !tax.CategoryCode.HasValue))
+                {
+                    throw new MissingDataException("Advance payment tax type and category are required (BG-X-45).");
+                }
+                if (advancePayment.InvoiceSpecifiedReferencedDocument != null &&
+                    String.IsNullOrWhiteSpace(advancePayment.InvoiceSpecifiedReferencedDocument.ID))
+                {
+                    throw new MissingDataException("Advance payment invoice reference ID is required when a reference is specified (BG-X-45).");
+                }
+            }
+        } // !_validateAdvancePayments()
 
 
         private void _WriteDocumentLevelSpecifiedTradeAllowanceCharge(ProfileAwareXmlTextWriter writer, AbstractTradeAllowanceCharge tradeAllowanceCharge)
@@ -1644,7 +1745,12 @@ namespace s2industries.ZUGFeRD
                 writer.WriteEndElement(); // !CalculatedAmount
 
                 writer.WriteElementString("ram", "TypeCode", tax.TypeCode.EnumToString());
-                writer.WriteOptionalElementString("ram", "ExemptionReason", tax.ExemptionReason);
+
+                if (_AllowsTaxExemptionReason(tax.CategoryCode))
+                {
+                    writer.WriteOptionalElementString("ram", "ExemptionReason", tax.ExemptionReason);
+                }
+
                 writer.WriteStartElement("ram", "BasisAmount");
                 writer.WriteValue(_formatDecimal(tax.BasisAmount));
                 writer.WriteEndElement(); // !BasisAmount
@@ -1667,7 +1773,7 @@ namespace s2industries.ZUGFeRD
                     writer.WriteElementString("ram", "CategoryCode", tax.CategoryCode.EnumToString());
                 }
 
-                if (tax.ExemptionReasonCode.HasValue)
+                if (tax.ExemptionReasonCode.HasValue && _AllowsTaxExemptionReason(tax.CategoryCode))
                 {
                     writer.WriteElementString("ram", "ExemptionReasonCode", tax.ExemptionReasonCode?.EnumToString());
                 }
