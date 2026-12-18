@@ -106,6 +106,17 @@ namespace s2industries.ZUGFeRD
         AET,
 
         /// <summary>
+        /// Consignment routing
+        /// </summary>
+        /// Information on routing of the consignment.
+        AIN,
+
+        /// <summary>
+        /// Processing Instructions
+        /// </summary>
+        BAR,
+
+        /// <summary>
         /// Waste information
         /// </summary>
         /// Text describing waste related information.
@@ -196,6 +207,12 @@ namespace s2industries.ZUGFeRD
         ///
         /// Note contains information mutually defined by trading partners.
         /// </summary>
-        ZZZ
+        ZZZ,
+
+        /// <summary>
+        /// Other service information
+        /// OSI is a code from the UNTDID 4451 code list.
+        /// </summary>
+        OSI
     }
 }
